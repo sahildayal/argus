@@ -19,6 +19,7 @@ import struct
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Callable
 from ctypes import wintypes as wt
 from dataclasses import asdict
@@ -112,8 +113,21 @@ def _new_pipe(address: str, sid: str, *, first: bool) -> int:
         _local_free(descriptor)
 
 
+def _uv_launchers(name: str) -> list[Path]:
+    """`uv tool install` also copies each launcher into its tool bin folder
+    (usually ~/.local/bin), and that copy is what normally runs. uv records the
+    destinations in a receipt inside this environment."""
+    try:
+        receipt = tomllib.loads((Path(sys.prefix) / "uv-receipt.toml").read_text(encoding="utf-8"))
+        paths = [Path(e["install-path"]) for e in receipt["tool"]["entrypoints"] if e["name"] == name]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []  # not a uv tool environment, or unreadable: trust nothing extra
+    return [p for p in paths if p.is_absolute() and p.name.lower() == f"{name}.exe"]
+
+
 def _launchers(name: str) -> set[Path]:
-    candidates = [Path(sys.prefix) / "Scripts" / f"{name}.exe", Path(sys.executable).with_name(f"{name}.exe")]
+    candidates = [Path(sys.prefix) / "Scripts" / f"{name}.exe", Path(sys.executable).with_name(f"{name}.exe"),
+                  *_uv_launchers(name)]
     return {p.resolve() for p in candidates if p.is_file()}
 
 
