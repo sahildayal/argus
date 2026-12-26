@@ -61,6 +61,97 @@ def test_launchers_ignore_path(name, tmp_path, monkeypatch):
     assert gate_pipe._launchers(name) == {(scripts / f"{name}.exe").resolve(), (runtime / f"{name}.exe").resolve()}
 
 
+def _uv_tool_env(tmp_path, monkeypatch, receipt: str | None):
+    """A uv tool environment whose launcher copies live in a separate bin folder."""
+    from pathlib import Path
+
+    prefix, bin_dir = tmp_path / "tools" / "argus-screens", tmp_path / "bin"
+    (prefix / "Scripts").mkdir(parents=True)
+    bin_dir.mkdir()
+    for folder in (prefix / "Scripts", bin_dir):
+        for name in ("argus", "argus-tray"):
+            (folder / f"{name}.exe").touch()
+    if receipt is not None:
+        (prefix / "uv-receipt.toml").write_text(receipt.format(bin=bin_dir.as_posix()), encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "executable", str(prefix / "Scripts" / "python.exe"))
+    return Path(prefix), Path(bin_dir)
+
+
+_RECEIPT = """[tool]
+requirements = [{{ name = "argus-screens" }}]
+entrypoints = [
+    {{ name = "argus", install-path = "{bin}/argus.exe", from = "argus-screens" }},
+    {{ name = "argus-tray", install-path = "{bin}/argus-tray.exe", from = "argus-screens" }},
+]
+"""
+
+
+@pytest.mark.parametrize("name", ["argus-tray", "argus"])
+def test_launchers_include_uv_tool_copies(name, tmp_path, monkeypatch):
+    from argus import gate_pipe
+
+    prefix, bin_dir = _uv_tool_env(tmp_path, monkeypatch, _RECEIPT)
+    expected = {(prefix / "Scripts" / f"{name}.exe").resolve(), (bin_dir / f"{name}.exe").resolve()}
+    assert gate_pipe._launchers(name) == expected
+
+
+@pytest.mark.parametrize("receipt", [
+    None,
+    "not toml [",
+    "[tool]\n",
+    "[tool]\nentrypoints = 3\n",
+    '[tool]\nentrypoints = ["argus-tray"]\n',
+    '[tool]\nentrypoints = [{{ name = "argus-tray" }}]\n',
+    '[tool]\nentrypoints = [{{ name = "argus-tray", install-path = 3 }}]\n',
+    '[tool]\nentrypoints = [{{ name = "argus-tray", install-path = "argus-tray.exe" }}]\n',
+    '[tool]\nentrypoints = [{{ name = "argus-tray", install-path = "{bin}/argus.exe" }}]\n',
+])
+def test_unusable_uv_receipt_adds_no_launcher(receipt, tmp_path, monkeypatch):
+    from argus import gate_pipe
+
+    prefix, bin_dir = _uv_tool_env(tmp_path, monkeypatch, receipt)
+    monkeypatch.chdir(bin_dir)  # a relative install-path must not resolve against the cwd
+    assert gate_pipe._launchers("argus-tray") == {(prefix / "Scripts" / "argus-tray.exe").resolve()}
+
+
+@pytest.mark.parametrize("launcher, extra, trusted", [
+    ("argus-tray", [], True),
+    ("argus", ["tray"], True),
+    ("argus", ["status"], False),
+    ("argus-tray", ["extra"], False),
+])
+def test_tray_started_from_a_uv_tool_copy_is_recognised(launcher, extra, trusted, tmp_path, monkeypatch):
+    """The process chain Windows shows for `uv tool install`: launcher copy, then
+    the venv's pythonw redirector, then the base interpreter owning the pipe."""
+    from argus import gate_pipe
+
+    prefix, bin_dir = _uv_tool_env(tmp_path, monkeypatch, _RECEIPT)
+    script = str(bin_dir / f"{launcher}.exe")
+    venv_python = prefix / "Scripts" / "pythonw.exe"
+    venv_python.touch()
+
+    class Process:
+        def __init__(self, exe, args, parent=None):
+            self._exe, self._args, self._parent = str(exe), [str(exe), *args], parent
+
+        def exe(self):
+            return self._exe
+
+        def cmdline(self):
+            return self._args
+
+        def parent(self):
+            return self._parent
+
+        def username(self):
+            return "me"
+
+    top = Process(script, extra)
+    redirector = Process(venv_python, [script, *extra], top)
+    assert gate_pipe._is_tray(Process(venv_python, [script, *extra], redirector)) is trusted
+
+
 def test_no_tray_on_the_current_pipe_name_fails_closed():
     """With nothing listening on this version's pipe name (no tray, or only an
     older tray that listens on its own name), a work-profile request is refused
